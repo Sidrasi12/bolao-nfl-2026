@@ -1,4 +1,15 @@
 Bolao.Ranking = {
+  normalizarTexto(texto) {
+    if (!texto) return '';
+    return texto
+      .toString()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '')
+      .trim();
+  },
+
   preseasonColumns: [
     { key: 'champion', label: 'Campeão' },
     { key: 'runner', label: 'Vice-campeão' },
@@ -20,56 +31,76 @@ Bolao.Ranking = {
     { key: 'wcNFC3', label: 'WC NFC 3' }
   ],
 
-  normalizarTexto(texto) {
-    if (!texto) return '';
-    return texto
-      .toString()
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]/g, '')
-      .trim();
-  },
-
   async render() {
     Bolao.App.content(`
       <div class="section-title">
         <h1>Ranking e premiação</h1>
         <select id="rank-mode" style="width:250px">
           <option value="general">Classificação geral</option>
+          <option value="playoffs">Playoffs</option>
           <option value="preseason">Pré-temporada</option>
-          <option value="accumulated_regular">Temporada regular (Acumulado)</option>
-          <option value="accumulated_playoffs">Playoffs (Acumulado)</option>
-          <optgroup label="Rodadas - Temporada Regular">
-            ${Array.from({ length: 18 }, (_, i) => `<option value="regular_${i + 1}">Rodada ${i + 1}</option>`).join('')}
-          </optgroup>
-          <optgroup label="Rodadas - Playoffs">
-            ${['Wild Card', 'Divisional', 'Finais de Conferência', 'Super Bowl'].map((x, i) => `<option value="playoffs_${i + 1}">${x}</option>`).join('')}
-          </optgroup>
         </select>
       </div>
       <div id="finance-summary" class="grid"></div>
       <div class="card" id="ranking" style="margin-top:16px">Carregando...</div>
       <div class="card" id="awards" style="margin-top:16px"></div>
-      <div class="card" id="round-details" style="margin-top:16px"></div>
     `);
     document.querySelector('#rank-mode').onchange = e => this.load(e.target.value);
     await this.load('general');
   },
 
   async source() {
-    const [us, ss, rs, ps] = await Promise.all([
+    const [us, ss, rs] = await Promise.all([
       Bolao.db.collection('users').get(),
       Bolao.db.collection('roundScores').where('season', '==', BOLAO_CONFIG.season).get(),
-      Bolao.db.collection('roundResults').where('season', '==', BOLAO_CONFIG.season).get(),
-      Bolao.db.collectionGroup('preseason').where('season', '==', String(BOLAO_CONFIG.season)).get().catch(() => ({ docs: [] }))
+      Bolao.db.collection('roundResults').where('season', '==', BOLAO_CONFIG.season).get()
     ]);
     return {
       users: us.docs.map(d => ({ uid: d.id, ...d.data() })).filter(x => x.active !== false),
       scores: ss.docs.map(d => d.data()),
-      roundResults: rs.docs.map(d => ({ id: d.id, ...d.data() })),
-      preseason: ps.docs.map(d => ({ uid: d.ref.parent.parent.id, ...d.data() }))
+      roundResults: rs.docs.map(d => ({ id: d.id, ...d.data() }))
     };
+  },
+
+  participantCell(user) {
+    const team = typeof Bolao.teamByAbbr === 'function'
+      ? Bolao.teamByAbbr(user.favoriteTeam)
+      : null;
+
+    const logoHtml = team?.logo
+      ? `<img class="rk-team-logo ranking-team-logo" src="${team.logo}" alt="${team.abbr}" title="${team.name}">`
+      : `<span class="rk-team-fallback ranking-team-logo">🏈</span>`;
+
+    return `
+      <span class="rk-participant">
+        ${logoHtml}
+        <span class="rk-participant-name" title="${user.name}">${user.name}</span>
+      </span>
+    `;
+  },
+
+  assignRankLabels(sortedRows) {
+    return sortedRows.map((row, index) => {
+      let anchorIndex = index;
+      while (anchorIndex > 0 && Bolao.Finance.same(sortedRows[anchorIndex - 1], row)) {
+        anchorIndex--;
+      }
+      const hasTie =
+        (anchorIndex + 1 < sortedRows.length && Bolao.Finance.same(sortedRows[anchorIndex + 1], row));
+      const posNumber = anchorIndex + 1;
+      return {
+        ...row,
+        rankNumber: posNumber,
+        rankLabel: hasTie ? `T${posNumber}` : `${posNumber}`
+      };
+    });
+  },
+
+  formatPts(value) {
+    const num = Number(value || 0);
+    return Number.isInteger(num)
+      ? String(num)
+      : num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   },
 
   async loadPreseasonMatrix(users) {
@@ -111,11 +142,30 @@ Bolao.Ranking = {
           }
         }
 
-        items[col.key] = { palpite, temOficial, acertou, pts };
+        items[col.key] = {
+          palpite,
+          oficial: temOficial ? oficial : 'Pendente',
+          temOficial,
+          acertou,
+          pts
+        };
       });
 
       const total = Number(u.preseasonPoints ?? pontosCalculados);
-      return { uid: u.uid, name: u.name || u.email, total, acertos, erros, items };
+      return {
+        uid: u.uid,
+        name: u.name || u.email,
+        favoriteTeam: u.favoriteTeam || '',
+        total,
+        preseason: total,
+        regular: 0,
+        playoffs: 0,
+        winnerHits: acertos,
+        difficultyHits: 0,
+        acertos,
+        erros,
+        items
+      };
     }));
 
     return {
@@ -124,132 +174,180 @@ Bolao.Ranking = {
     };
   },
 
-  renderPreseasonTable(box, matrixData) {
-    const { gabarito, rows } = matrixData;
-
-    const headers = [
-      '<th>#</th>',
-      '<th>Participante</th>',
-      '<th>Total</th>',
-      '<th>Acertos / Erros</th>',
-      ...this.preseasonColumns.map(col => `<th>${col.label}</th>`)
-    ].join('');
-
-    const gabaritoCells = this.preseasonColumns.map(col => {
-      const val = gabarito[col.key];
-      const isPendente = !val || this.normalizarTexto(val) === 'pendente';
-      return `<td>${isPendente ? '<span class="muted">Pendente</span>' : `<b>${val}</b>`}</td>`;
-    }).join('');
-
-    const gabaritoRow = `
-      <tr class="gabarito-row" data-is-gabarito="true" style="background:rgba(255,255,255,0.06);border-bottom:2px solid rgba(255,255,255,0.15)">
-        <td>★</td>
-        <td><b>Gabarito Oficial</b></td>
-        <td>—</td>
-        <td>—</td>
-        ${gabaritoCells}
-      </tr>
-    `;
-
-    const participantRows = rows.map((row, idx) => {
-      const cells = this.preseasonColumns.map(col => {
-        const item = row.items[col.key];
-        let statusHtml = '<span class="muted">0 pts (Aguardando)</span>';
-
-        if (item.temOficial) {
-          statusHtml = item.acertou
-            ? `<span style="color:#1e8e3e;font-weight:600">+${item.pts} pts ✓</span>`
-            : `<span style="color:#d93025;font-weight:600">0 pts ✕</span>`;
-        }
-
-        return `<td><div>${item.palpite}</div><small>${statusHtml}</small></td>`;
-      }).join('');
-
-      return `
-        <tr class="${row.uid === Bolao.Auth.user.uid ? 'me' : ''}">
-          <td class="rank">${idx + 1}</td>
-          <td><b>${row.name}</b></td>
-          <td><b>${row.total.toFixed(2)}</b></td>
-          <td><span style="color:#27ae60">${row.acertos}✓</span> / <span style="color:#e74c3c">${row.erros}✕</span></td>
-          ${cells}
-        </tr>
-      `;
-    }).join('');
-
-    box.innerHTML = `
-      <div class="table-wrap" style="overflow-x:auto">
-        <table style="white-space:nowrap">
-          <thead><tr>${headers}</tr></thead>
-          <tbody>
-            ${gabaritoRow}
-            ${participantRows || '<tr><td colspan="22" class="muted">Nenhum participante encontrado.</td></tr>'}
-          </tbody>
-        </table>
-      </div>
-    `;
-  },
-
-  rows(users, scores, mode, preseasonData = []) {
+  rows(users, scores, mode) {
     if (mode === 'general') {
       return users.map(u => {
-        const a = scores.filter(x => x.userId === u.uid);
-        const regular = a.filter(x => x.stage === 'regular' || !x.stage).reduce((s, x) => s + (x.points || 0), 0);
-        const playoffs = a.filter(x => x.stage === 'playoffs').reduce((s, x) => s + (x.points || 0), 0);
-        const userPre = preseasonData.find(p => p.uid === u.uid);
-        const preseason = u.preseasonPoints || userPre?.points || 0;
-        const winnerHits = a.reduce((s, x) => s + (x.winnerHits || 0), 0);
-        const difficultyHits = a.reduce((s, x) => s + (x.difficultyHits || 0), 0);
+        const userScores = scores.filter(x => x.userId === u.uid);
+        const regularScores = userScores.filter(x => x.stage === 'regular' || !x.stage);
+        const playoffScores = userScores.filter(x => x.stage === 'playoffs');
+
+        const weeks = {};
+        for (let w = 1; w <= 18; w++) {
+          const found = regularScores.find(x => Number(x.week) === w);
+          weeks[w] = found ? Number(found.points || 0) : null;
+        }
+
+        const regular = regularScores.reduce((s, x) => s + Number(x.points || 0), 0);
+        const playoffs = playoffScores.reduce((s, x) => s + Number(x.points || 0), 0);
+        const preseason = Number(u.preseasonPoints || 0);
+        const winnerHits = userScores.reduce((s, x) => s + Number(x.winnerHits || 0), 0);
+        const difficultyHits = userScores.reduce((s, x) => s + Number(x.difficultyHits || 0), 0);
         const total = +(regular + playoffs + preseason).toFixed(2);
-        return { uid: u.uid, name: u.name || u.email, regular, playoffs, preseason, total, winnerHits, difficultyHits };
+
+        return {
+          uid: u.uid,
+          name: u.name || u.email,
+          favoriteTeam: u.favoriteTeam || '',
+          regular,
+          playoffs,
+          preseason,
+          weeks,
+          total,
+          winnerHits,
+          difficultyHits
+        };
       });
     }
 
     if (mode === 'accumulated_regular') {
       return users.map(u => {
         const a = scores.filter(x => x.userId === u.uid && (x.stage === 'regular' || !x.stage));
-        const regular = a.reduce((s, x) => s + (x.points || 0), 0);
-        const winnerHits = a.reduce((s, x) => s + (x.winnerHits || 0), 0);
-        const difficultyHits = a.reduce((s, x) => s + (x.difficultyHits || 0), 0);
-        return { uid: u.uid, name: u.name || u.email, regular, playoffs: 0, preseason: 0, total: +regular.toFixed(2), winnerHits, difficultyHits };
+        const regular = a.reduce((s, x) => s + Number(x.points || 0), 0);
+        const winnerHits = a.reduce((s, x) => s + Number(x.winnerHits || 0), 0);
+        const difficultyHits = a.reduce((s, x) => s + Number(x.difficultyHits || 0), 0);
+        return {
+          uid: u.uid,
+          name: u.name || u.email,
+          favoriteTeam: u.favoriteTeam || '',
+          regular,
+          playoffs: 0,
+          preseason: 0,
+          total: +regular.toFixed(2),
+          winnerHits,
+          difficultyHits
+        };
       });
     }
 
-    if (mode === 'accumulated_playoffs') {
-      return users.map(u => {
-        const a = scores.filter(x => x.userId === u.uid && x.stage === 'playoffs');
-        const playoffs = a.reduce((s, x) => s + (x.points || 0), 0);
-        const winnerHits = a.reduce((s, x) => s + (x.winnerHits || 0), 0);
-        const difficultyHits = a.reduce((s, x) => s + (x.difficultyHits || 0), 0);
-        return { uid: u.uid, name: u.name || u.email, regular: 0, playoffs, preseason: 0, total: +playoffs.toFixed(2), winnerHits, difficultyHits };
-      });
-    }
-
-    const [stage, w] = mode.split('_');
+    // mode === 'playoffs' ou 'accumulated_playoffs'
     return users.map(u => {
-      const a = scores.filter(x => x.userId === u.uid && (x.stage || 'regular') === stage && Number(x.week) === Number(w));
-      const pts = a.reduce((s, x) => s + (x.points || 0), 0);
-      const winnerHits = a.reduce((s, x) => s + (x.winnerHits || 0), 0);
-      const difficultyHits = a.reduce((s, x) => s + (x.difficultyHits || 0), 0);
+      const a = scores.filter(x => x.userId === u.uid && x.stage === 'playoffs');
+      const rounds = {};
+      for (let w = 1; w <= 4; w++) {
+        const found = a.find(x => Number(x.week) === w);
+        rounds[w] = found ? Number(found.points || 0) : null;
+      }
+
+      const playoffs = a.reduce((s, x) => s + Number(x.points || 0), 0);
+      const winnerHits = a.reduce((s, x) => s + Number(x.winnerHits || 0), 0);
+      const difficultyHits = a.reduce((s, x) => s + Number(x.difficultyHits || 0), 0);
+
       return {
         uid: u.uid,
         name: u.name || u.email,
-        regular: stage === 'regular' ? pts : 0,
-        playoffs: stage === 'playoffs' ? pts : 0,
+        favoriteTeam: u.favoriteTeam || '',
+        regular: 0,
+        playoffs: +playoffs.toFixed(2),
         preseason: 0,
-        total: +pts.toFixed(2),
+        rounds,
+        total: +playoffs.toFixed(2),
         winnerHits,
         difficultyHits
       };
     });
   },
 
+  renderGeneralTable(box, rows) {
+    const ranked = this.assignRankLabels(rows);
+    const weekHeaders = Array.from({ length: 18 }, (_, i) => `<th class="rk-week-col">S${i + 1}</th>`).join('');
+
+    box.innerHTML = `
+      <div class="table-wrap rk-pool-wrap">
+        <table class="rk-pool-table">
+          <thead>
+            <tr>
+              <th class="rk-sticky-col rk-col-rank">POS</th>
+              <th class="rk-sticky-col-2 rk-col-player">PARTICIPANTE</th>
+              <th class="rk-col-total">PONTOS<br>TOTAIS</th>
+              <th>PLAYOFFS</th>
+              <th>PRÉ-TEMP.</th>
+              ${weekHeaders}
+              <th>ACERTOS<br>VENCEDOR</th>
+              <th>ACERTOS<br>VD/VF</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${ranked.map(r => {
+              const isMe = r.uid === Bolao.Auth.user.uid;
+              const weekCells = Array.from({ length: 18 }, (_, i) => {
+                const val = r.weeks[i + 1];
+                return `<td class="rk-week-cell ${val === null ? 'is-empty' : ''}"><span>${val === null ? '—' : this.formatPts(val)}</span></td>`;
+              }).join('');
+
+              return `
+                <tr class="${isMe ? 'me' : ''}">
+                  <td class="rk-sticky-col rk-col-rank rank">${r.rankLabel}</td>
+                  <td class="rk-sticky-col-2 rk-col-player">${this.participantCell(r)}</td>
+                  <td class="rk-col-total"><span class="rk-total-pill">${this.formatPts(r.total)}</span></td>
+                  <td class="rk-stage-cell">${this.formatPts(r.playoffs)}</td>
+                  <td class="rk-stage-cell">${this.formatPts(r.preseason)}</td>
+                  ${weekCells}
+                  <td class="rk-stat-cell">${r.winnerHits}</td>
+                  <td class="rk-stat-cell">${r.difficultyHits}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  },
+
+  renderPlayoffsTable(box, rows) {
+    const ranked = this.assignRankLabels(rows);
+
+    box.innerHTML = `
+      <div class="table-wrap rk-pool-wrap">
+        <table class="rk-pool-table">
+          <thead>
+            <tr>
+              <th class="rk-sticky-col rk-col-rank">POS</th>
+              <th class="rk-sticky-col-2 rk-col-player">PARTICIPANTE</th>
+              <th>WILD CARD</th>
+              <th>DIVISIONAL ROUND</th>
+              <th>CONFERÊNCIA</th>
+              <th>SUPER BOWL</th>
+              <th class="rk-col-total">TOTAL PLAYOFFS</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${ranked.map(r => {
+              const isMe = r.uid === Bolao.Auth.user.uid;
+              const roundCells = [1, 2, 3, 4].map(w => {
+                const val = r.rounds[w];
+                return `<td class="rk-week-cell ${val === null ? 'is-empty' : ''}"><span>${val === null ? '—' : this.formatPts(val)}</span></td>`;
+              }).join('');
+
+              return `
+                <tr class="${isMe ? 'me' : ''}">
+                  <td class="rk-sticky-col rk-col-rank rank">${r.rankLabel}</td>
+                  <td class="rk-sticky-col-2 rk-col-player">${this.participantCell(r)}</td>
+                  ${roundCells}
+                  <td class="rk-col-total"><span class="rk-total-pill">${this.formatPts(r.playoffs)}</span></td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  },
+
   async load(mode) {
     const box = document.querySelector('#ranking');
     const awardsBox = document.querySelector('#awards');
-    const detail = document.querySelector('#round-details');
     box.textContent = 'Carregando...';
     awardsBox.innerHTML = '';
-    detail.innerHTML = '';
 
     try {
       const data = await this.source();
@@ -261,43 +359,76 @@ Bolao.Ranking = {
         <div class="card"><div class="muted">Prêmio por rodada</div><div class="metric">${Bolao.Finance.money(f.roundPrize)}</div></div>
       `;
 
+      // 3ª TABELA: PRÉ-TEMPORADA (mantida nos moldes atuais)
       if (mode === 'preseason') {
-        const matrixData = await this.loadPreseasonMatrix(data.users);
-        this.renderPreseasonTable(box, matrixData);
+        const { gabarito, rows } = await this.loadPreseasonMatrix(data.users);
+
+        const gabaritoRow = `
+          <tr class="gabarito-row" data-is-gabarito="true" style="background:rgba(255,255,255,0.06);border-bottom:2px solid rgba(255,255,255,0.15)">
+            <td>★</td>
+            <td><span class="gabarito-badge">📋 <b>Gabarito Oficial</b></span></td>
+            <td><b>—</b></td>
+            <td><b>—</b></td>
+            ${this.preseasonColumns.map(col => {
+              const val = gabarito[col.key];
+              const isPend = !val || this.normalizarTexto(val) === 'pendente';
+              return `<td><small class="${isPend ? 'muted' : ''}">${isPend ? 'Pendente' : val}</small></td>`;
+            }).join('')}
+          </tr>
+        `;
+
+        box.innerHTML = `
+          <div class="table-wrap" style="overflow-x:auto">
+            <table style="white-space:nowrap">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Participante</th>
+                  <th>Total</th>
+                  <th>Acertos / Erros</th>
+                  ${this.preseasonColumns.map(col => `<th>${col.label}</th>`).join('')}
+                </tr>
+              </thead>
+              <tbody>
+                ${gabaritoRow}
+                ${rows.map((r, i) => `
+                  <tr class="${r.uid === Bolao.Auth.user.uid ? 'me' : ''}">
+                    <td class="rank">${i + 1}</td>
+                    <td><b>${r.name}</b></td>
+                    <td><b>${r.total.toFixed(2)}</b></td>
+                    <td><span style="color:#27ae60">${r.acertos}✓</span> / <span style="color:#e74c3c">${r.erros}✕</span></td>
+                    ${this.preseasonColumns.map(col => {
+                      const item = r.items[col.key];
+                      if (!item.temOficial) {
+                        return `<td><div>${item.palpite}</div><small class="muted">0 pts (Aguardando)</small></td>`;
+                      }
+                      const badge = item.acertou
+                        ? `<small style="color:#27ae60;font-weight:bold">+${item.pts} pts ✓</small>`
+                        : `<small style="color:#e74c3c">0 pts ✕</small>`;
+                      return `<td><div>${item.palpite}</div>${badge}</td>`;
+                    }).join('')}
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+        awardsBox.style.display = 'none';
         return;
       }
 
-      const rows = this.rows(data.users, data.scores, mode, data.preseason)
-        .sort((a, b) => Bolao.Finance.compare(a, b));
+      awardsBox.style.display = 'block';
+      const rows = this.rows(data.users, data.scores, mode).sort((a, b) => Bolao.Finance.compare(a, b));
 
-      box.innerHTML = `
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>#</th><th>Participante</th><th>Regular</th><th>Playoffs</th><th>Pré</th><th>Total</th><th>Vencedores</th><th>VD/VF</th></tr>
-            </thead>
-            <tbody>
-              ${rows.map((r, i) => `
-                <tr class="${r.uid === Bolao.Auth.user.uid ? 'me' : ''}">
-                  <td class="rank">${i + 1}</td>
-                  <td>${r.name}</td>
-                  <td>${r.regular.toFixed(2)}</td>
-                  <td>${r.playoffs.toFixed(2)}</td>
-                  <td>${r.preseason.toFixed(2)}</td>
-                  <td><b>${r.total.toFixed(2)}</b></td>
-                  <td>${r.winnerHits}</td>
-                  <td>${r.difficultyHits}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      `;
+      // 1ª TABELA: CLASSIFICAÇÃO GERAL
+      if (mode === 'general') {
+        this.renderGeneralTable(box, rows);
+      } else {
+        // 2ª TABELA: PLAYOFFS
+        this.renderPlayoffsTable(box, rows);
+      }
 
       await this.renderAwards(mode, data, rows, f);
-      if (mode.includes('_') && mode !== 'accumulated_regular' && mode !== 'accumulated_playoffs') {
-        await this.details(mode);
-      }
     } catch (e) {
       box.textContent = 'Erro ao carregar ranking: ' + e.message;
     }
@@ -308,8 +439,8 @@ Bolao.Ranking = {
     const { users, scores, roundResults } = data;
 
     if (mode === 'general') {
-      const regularRows = this.rows(users, scores, 'accumulated_regular', data.preseason).sort((a, b) => Bolao.Finance.compare(a, b));
-      const playoffRows = this.rows(users, scores, 'accumulated_playoffs', data.preseason).sort((a, b) => Bolao.Finance.compare(a, b));
+      const regularRows = this.rows(users, scores, 'accumulated_regular').sort((a, b) => Bolao.Finance.compare(a, b));
+      const playoffRows = this.rows(users, scores, 'playoffs').sort((a, b) => Bolao.Finance.compare(a, b));
 
       const regAwards = Bolao.Finance.accumulatedAwards(regularRows, f.regularPool);
       const playAwards = Bolao.Finance.accumulatedAwards(playoffRows, f.playoffPool);
@@ -344,6 +475,7 @@ Bolao.Ranking = {
 
       const financialSummary = users.map(u => {
         let prizeTotal = 0;
+
         const finalMatch = finalAwards.find(x => x.name === (u.name || u.email));
         if (finalMatch) prizeTotal += finalMatch.amount;
 
@@ -362,8 +494,10 @@ Bolao.Ranking = {
             if (top > 0) {
               const winners = sorted.filter(s => s.weekPoints === top);
               const isWinner = winners.some(s => s.uid === u.uid || s.name === (u.name || u.email));
-              if (isWinner && !res.id.includes('playoffs_4')) {
-                prizeTotal += (f.roundPrize / winners.length);
+              if (isWinner) {
+                if (!res.id.includes('playoffs_4')) {
+                  prizeTotal += (f.roundPrize / winners.length);
+                }
               }
             }
           }
@@ -444,21 +578,7 @@ Bolao.Ranking = {
           </table>
         </div>
       `;
-    } else if (mode === 'accumulated_regular') {
-      const reg = Bolao.Finance.accumulatedAwards(rows, f.regularPool);
-      box.innerHTML = `
-        <h2>Premiação da Temporada Regular (Acumulado)</h2>
-        <p>Fundo total da temporada regular: <strong>${Bolao.Finance.money(f.regularPool)}</strong></p>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Posição</th><th>Participante</th><th>Prêmio Estimado</th></tr></thead>
-            <tbody>
-              ${reg.length ? reg.map((x, i) => `<tr><td><b>${i + 1}º</b></td><td>${x.name}</td><td><b>${Bolao.Finance.money(x.amount)}</b></td></tr>`).join('') : '<tr><td colspan="3" class="muted">A definir</td></tr>'}
-            </tbody>
-          </table>
-        </div>
-      `;
-    } else if (mode === 'accumulated_playoffs') {
+    } else if (mode === 'playoffs') {
       const play = Bolao.Finance.accumulatedAwards(rows, f.playoffPool);
       box.innerHTML = `
         <h2>Premiação dos Playoffs (Acumulado)</h2>
@@ -472,66 +592,6 @@ Bolao.Ranking = {
           </table>
         </div>
       `;
-    } else {
-      const [stage, w] = mode.split('_');
-      const eligible = stage === 'regular' || (stage === 'playoffs' && +w <= 3);
-      const a = eligible ? Bolao.Finance.roundAwards(rows, f.roundPrize) : [];
-      box.innerHTML = eligible ? `
-        <h2>Prêmio da Rodada</h2>
-        <p>Valor total do prêmio desta rodada: <strong>${Bolao.Finance.money(f.roundPrize)}</strong></p>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Participante</th><th>Prêmio da Rodada</th></tr></thead>
-            <tbody>
-              ${a.length ? a.map(x => `<tr><td>${x.name}</td><td><b>${Bolao.Finance.money(x.amount)}</b></td></tr>`).join('') : '<tr><td colspan="2" class="muted">A definir após a apuração da rodada.</td></tr>'}
-            </tbody>
-          </table>
-        </div>
-      ` : `
-        <h2>Premiação da Etapa</h2>
-        <p>O Super Bowl pontua nos playoffs e na classificação geral, mas não possui prêmio específico de rodada conforme o regulamento.</p>
-      `;
     }
-  },
-
-  async details(mode) {
-    const [stage, w] = mode.split('_');
-    const docId = `${BOLAO_CONFIG.season}_${stage}_${w}`;
-    const snap = await Bolao.db.collection('roundResults').doc(docId).get();
-    const box = document.querySelector('#round-details');
-    if (!snap.exists) {
-      box.innerHTML = '<p class="muted">Rodada ainda não apurada.</p>';
-      return;
-    }
-    const r = snap.data();
-    const games = r.games || [];
-    const scores = r.scores || [];
-    box.innerHTML = `
-      <h2>Detalhamento dos palpites</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Participante</th>
-              ${games.map(g => `<th>${g.away} @ ${g.home}</th>`).join('')}
-              <th>Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${scores.map(s => `
-              <tr>
-                <td><b>${s.name}</b></td>
-                ${games.map(g => {
-                  const p = (s.picks || {})[g.id];
-                  if (!p || !p.winner) return '<td class="muted">—</td>';
-                  return `<td>${p.winner} ${p.difficulty || ''} <small class="muted">(${Number(p.points || 0).toFixed(2)})</small></td>`;
-                }).join('')}
-                <td><b>${Number(s.weekPoints || 0).toFixed(2)}</b></td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    `;
   }
 };
