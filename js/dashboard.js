@@ -1,7 +1,7 @@
 Bolao.Dashboard = {
   weekStartTuesday(week) {
-    // Terça-feira de início da Semana 1 (08/09/2026 00:00 Brasília)
-    const weekOne = new Date(2026, 8, 8, 0, 0, 0, 0);
+    // Terça-feira de início da Semana 1 (08/09/2026 06:00 Brasília)
+    const weekOne = new Date(2026, 8, 8, 6, 0, 0, 0);
     return new Date(weekOne.getTime() + (week - 1) * 7 * 24 * 60 * 60 * 1000);
   },
 
@@ -11,14 +11,15 @@ Bolao.Dashboard = {
       now.toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' })
     );
 
-    const weekOneTuesday = new Date(2026, 8, 8, 0, 0, 0, 0);
+    // A semana vira toda terça-feira às 06:00
+    const weekOneTuesday = new Date(2026, 8, 8, 6, 0, 0, 0);
     const elapsed = brasilia.getTime() - weekOneTuesday.getTime();
     const calculated = Math.floor(elapsed / (7 * 24 * 60 * 60 * 1000)) + 1;
 
     return Math.max(1, Math.min(22, calculated));
   },
 
-  // Última rodada fechada (vira toda terça-feira às 00:00)
+  // Última rodada fechada (vira toda terça-feira às 06:00)
   previousCompletedWeek() {
     const current = this.currentWeek();
     return Math.max(0, current - 1);
@@ -103,7 +104,7 @@ Bolao.Dashboard = {
     if (!refWeek || !podiumUsers.length) {
       return `
         <div class="card dash-empty">
-          O pódio da rodada anterior será exibido aqui após a apuração da primeira rodada (atualizado toda terça-feira).
+          O pódio da rodada anterior será exibido aqui após a apuração da primeira rodada (atualizado toda terça-feira às 06h).
         </div>
       `;
     }
@@ -122,7 +123,7 @@ Bolao.Dashboard = {
       <div class="dash-podium-header">
         <div>
           <h2>Pódio da rodada anterior</h2>
-          <span class="muted">${weekLabel} · Atualizado toda terça-feira</span>
+          <span class="muted">${weekLabel} · Atualizado toda terça-feira às 06h</span>
         </div>
       </div>
 
@@ -131,20 +132,20 @@ Bolao.Dashboard = {
           const player = podiumUsers[idx];
           if (!player) {
             return `
-              <div class="dash-podium-card ${medal.cls} is-empty">
-                <div class="dash-podium-pos">${medal.label}</div>
+              <div class="dash-podium-card \${medal.cls} is-empty">
+                <div class="dash-podium-pos">\${medal.label}</div>
                 <div class="dash-podium-name muted">Aguardando</div>
-                <div class="dash-podium-medal">${medal.icon}</div>
+                <div class="dash-podium-medal">\${medal.icon}</div>
               </div>
             `;
           }
 
           return `
-            <div class="dash-podium-card ${medal.cls}">
-              <div class="dash-podium-pos">${medal.label}</div>
-              <div class="dash-podium-avatar">${this.renderAvatar(player)}</div>
+            <div class="dash-podium-card \${medal.cls}">
+              <div class="dash-podium-pos">\${medal.label}</div>
+              <div class="dash-podium-avatar">\${this.renderAvatar(player)}</div>
               <div class="dash-podium-name" title="${player.name}">${player.name}</div>
-              <div class="dash-podium-pts">${this.formatPoints(player.roundPoints)} pts</div>
+              <div class="dash-podium-pts">\${this.formatPoints(player.roundPoints)} pts</div>
               <div class="dash-podium-medal" aria-label="Medalha ${medal.cls}">${medal.icon}</div>
             </div>
           `;
@@ -243,102 +244,4 @@ Bolao.Dashboard = {
       const scores = scoresSnap.docs.map(d => d.data());
 
       // 1. Classificação geral atualizada (todas as rodadas já apuradas)
-      const currentStandings = this.buildOverallRanking(users, scores, Infinity);
-      const me = currentStandings.rankMap.get(Bolao.Auth.user.uid);
-
-      document.querySelector('#my-points').textContent = me
-        ? this.formatPoints(me.total)
-        : '0,00';
-      document.querySelector('#my-rank').textContent = me
-        ? this.formatOrdinal(me.rank)
-        : '—';
-
-      // 2. Pódio da rodada anterior (atualizado toda terça-feira)
-      // Se a rodada anterior imediata ainda não foi apurada, usa a última rodada apurada <= prevWeek
-      const completedOrders = [...new Set(scores.map(s => this.chronologicalOrder(s)))]
-        .filter(o => o > 0 && o <= prevWeek)
-        .sort((a, b) => b - a);
-
-      const podiumWeek = completedOrders[0] || 0;
-      let podiumUsers = [];
-
-      if (podiumWeek > 0) {
-        podiumUsers = users
-          .map(u => {
-            const wScores = scores.filter(
-              s => s.userId === u.uid && this.chronologicalOrder(s) === podiumWeek
-            );
-            const roundPoints = +wScores.reduce((sum, s) => sum + Number(s.points || 0), 0).toFixed(2);
-            const winnerHits = wScores.reduce((sum, s) => sum + Number(s.winnerHits || 0), 0);
-            const difficultyHits = wScores.reduce((sum, s) => sum + Number(s.difficultyHits || 0), 0);
-            return {
-              uid: u.uid,
-              name: u.name || u.email || 'Participante',
-              favoriteTeam: u.favoriteTeam || '',
-              roundPoints,
-              winnerHits,
-              difficultyHits,
-              hasScore: wScores.length > 0
-            };
-          })
-          .filter(u => u.hasScore)
-          .sort((a, b) =>
-            b.roundPoints - a.roundPoints ||
-            b.winnerHits - a.winnerHits ||
-            b.difficultyHits - a.difficultyHits ||
-            a.name.localeCompare(b.name, 'pt-BR')
-          )
-          .slice(0, 3);
-      }
-
-      document.querySelector('#dash-podium').innerHTML = this.renderPodium(podiumUsers, podiumWeek);
-
-      // 3. Movimentação no ranking geral (compara standings após podiumWeek vs podiumWeek - 1)
-      let risers = [];
-      let fallers = [];
-
-      if (podiumWeek >= 2) {
-        const latestStandings = this.buildOverallRanking(users, scores, podiumWeek);
-        const beforeStandings = this.buildOverallRanking(users, scores, podiumWeek - 1);
-
-        const deltas = latestStandings.list.map(player => {
-          const prev = beforeStandings.rankMap.get(player.uid);
-          const previousRank = prev ? prev.rank : player.rank;
-          // Positivo = subiu posições (ex: era #11, foi para #8 => delta = +3)
-          const delta = previousRank - player.rank;
-          return {
-            uid: player.uid,
-            name: player.name,
-            favoriteTeam: player.favoriteTeam,
-            currentRank: player.rank,
-            previousRank,
-            delta
-          };
-        });
-
-        risers = deltas
-          .filter(d => d.delta > 0)
-          .sort((a, b) => b.delta - a.delta || a.currentRank - b.currentRank)
-          .slice(0, 5);
-
-        fallers = deltas
-          .filter(d => d.delta < 0)
-          .sort((a, b) => a.delta - b.delta || b.currentRank - a.currentRank)
-          .slice(0, 5);
-      }
-
-      document.querySelector('#dash-movers-up').innerHTML = this.renderMoversList(risers, 'up');
-      document.querySelector('#dash-movers-down').innerHTML = this.renderMoversList(fallers, 'down');
-    } catch (error) {
-      document.querySelector('#my-points').textContent = '--';
-      document.querySelector('#my-rank').textContent = '--';
-      document.querySelector('#dash-podium').innerHTML =
-        '<div class="card">Não foi possível carregar o pódio da rodada.</div>';
-      document.querySelector('#dash-movers-up').innerHTML =
-        '<div class="muted">Erro ao carregar.</div>';
-      document.querySelector('#dash-movers-down').innerHTML =
-        '<div class="muted">Erro ao carregar.</div>';
-      console.error('Falha ao carregar o dashboard:', error);
-    }
-  }
-};
+      const currentStandings = this.buildOverallRanking(users,
